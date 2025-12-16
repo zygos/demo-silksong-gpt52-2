@@ -43,6 +43,43 @@ export const Tuning = {
     },
   },
 
+  enemy: {
+    combat: {
+      hurtIFrameMs: 120,
+      flashMs: 55,
+      knockbackX: 160,
+      knockbackY: 140,
+      hitstopMs: 40,
+    },
+
+    melee: {
+      width: 14,
+      height: 18,
+      hp: 2,
+      maxSpeed: 140,
+      accel: 900,
+      aggroRangePx: 220,
+      patrolRangePx: 90,
+      contactDamageCooldownMs: 520,
+    },
+
+    ranged: {
+      width: 14,
+      height: 18,
+      hp: 2,
+      fireRangePx: 320,
+      fireCooldownMs: 900,
+      projectileSpeed: 360,
+      projectileLifespanMs: 1600,
+      contactDamageCooldownMs: 520,
+    },
+
+    loot: {
+      minCoins: 1,
+      maxCoins: 3,
+    },
+  },
+
   camera: {
     lerpX: 0.12,
     lerpY: 0.12,

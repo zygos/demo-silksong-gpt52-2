@@ -69,6 +69,10 @@ export class Player {
     this.collider = this.scene.physics.add.collider(this.sprite, layer);
   }
 
+  getAttackHitbox(): Phaser.GameObjects.Rectangle | undefined {
+    return this.attackHitbox;
+  }
+
   get isInvulnerable(): boolean {
     return this.scene.time.now < this.timers.iFrameUntil;
   }
@@ -274,6 +278,15 @@ export class Player {
     const hit = this.attackHitbox ?? this.scene.add.rectangle(0, 0, 10, 10, 0xffffff, 0);
     this.attackHitbox = hit;
 
+    if (!hit.body) {
+      this.scene.physics.add.existing(hit);
+      const body = hit.body as unknown as Phaser.Physics.Arcade.Body;
+      body.setAllowGravity(false);
+      body.setImmovable(true);
+      body.enable = false;
+      hit.setVisible(false);
+    }
+
     const hb = Tuning.player.combat.hitbox;
     hit.width = hb.width;
     hit.height = hb.height;
@@ -282,11 +295,18 @@ export class Player {
       this.sprite.y + hb.offsetY,
     );
 
+    const body = hit.body as unknown as Phaser.Physics.Arcade.Body;
+    body.setSize(hb.width, hb.height);
+    body.enable = true;
+
     // Debug visualization (kept off by default)
     // hit.setFillStyle(0xff0000, 0.2);
 
     this.scene.time.delayedCall(70, () => {
       hit.setPosition(-9999, -9999);
+      if (hit.body) {
+        (hit.body as Phaser.Physics.Arcade.Body).enable = false;
+      }
     });
   }
 }

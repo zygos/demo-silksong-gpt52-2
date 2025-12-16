@@ -1,5 +1,10 @@
 import Phaser from 'phaser';
 import { Player } from '../entities/Player';
+import { CurrencyDrop } from '../entities/CurrencyDrop';
+import { EnemyBase } from '../entities/enemies/EnemyBase';
+import { MeleeEnemy } from '../entities/enemies/MeleeEnemy';
+import { RangedEnemy } from '../entities/enemies/RangedEnemy';
+import { EnemyProjectile } from '../entities/enemies/EnemyProjectile';
 import { InputManager } from '../systems/Input';
 import { Tuning } from '../tuning';
 import { loadSave, saveGame, type SaveData } from '../systems/Save';
@@ -17,6 +22,21 @@ export type HUDData = {
 export class GameScene extends Phaser.Scene {
   private inputManager!: InputManager;
   private player!: Player;
+
+  private enemySprites?: Phaser.Physics.Arcade.Group;
+  private enemies: EnemyBase[] = [];
+
+  private projectileGroup?: Phaser.Physics.Arcade.Group;
+  private projectilePool: EnemyProjectile[] = [];
+
+  private dropZones?: Phaser.Physics.Arcade.StaticGroup;
+
+  private enemySolidCollider?: Phaser.Physics.Arcade.Collider;
+  private projectileSolidCollider?: Phaser.Physics.Arcade.Collider;
+  private attackOverlap?: Phaser.Physics.Arcade.Collider;
+
+  private hitstopResumeAt = 0;
+  private hitstopEvent?: Phaser.Time.TimerEvent;
 
   private currentMap?: Phaser.Tilemaps.Tilemap;
   private solids?: Phaser.Tilemaps.TilemapLayer;
@@ -57,6 +77,71 @@ export class GameScene extends Phaser.Scene {
     // Player (created once, repositioned per room)
     this.player = new Player(this, 64, 64);
     this.player.setThreadDashUnlocked(this.save.abilities.threadDash);
+
+    // Combat groups (persist across rooms; children are cleared per room)
+    this.enemySprites = this.physics.add.group();
+    this.projectileGroup = this.physics.add.group();
+    this.dropZones = this.physics.add.staticGroup();
+
+    // Player touching enemies
+    this.physics.add.overlap(this.player.sprite, this.enemySprites, (_p, e) => {
+      const enemySprite = e as Phaser.Types.Physics.Arcade.SpriteWithDynamicBody;
+      const enemy = enemySprite.getData('enemy') as EnemyBase | undefined;
+      if (!enemy) return;
+
+      const now = this.time.now;
+      const next = Number(enemySprite.getData('nextTouchDamageAt') ?? 0);
+      if (now < next) return;
+
+      const cd = enemy.kind === 'melee' ? Tuning.enemy.melee.contactDamageCooldownMs : Tuning.enemy.ranged.contactDamageCooldownMs;
+      enemySprite.setData('nextTouchDamageAt', now + cd);
+
+      if (!this.player.isInvulnerable) {
+        this.player.damage(enemySprite.x);
+        this.emitDust(this.player.sprite.x, this.player.sprite.y, 10);
+        this.cameras.main.shake(60, 0.006);
+        this.applyHitstop(Math.min(55, Tuning.enemy.combat.hitstopMs));
+        if (this.player.hp <= 0) {
+          this.player.hp = this.player.maxHp;
+          saveGame(this.save);
+          this.loadRoom(this.save.checkpoint.roomKey, this.save.checkpoint.spawnName, true);
+        }
+      }
+    });
+
+    // Enemy projectiles hitting player
+    this.physics.add.overlap(this.player.sprite, this.projectileGroup, (_p, pr) => {
+      const projSprite = pr as Phaser.Types.Physics.Arcade.ImageWithDynamicBody;
+      const proj = projSprite.getData('proj') as EnemyProjectile | undefined;
+      if (!proj) return;
+      proj.despawn();
+
+      if (!this.player.isInvulnerable) {
+        this.player.damage(projSprite.x);
+        this.emitDust(this.player.sprite.x, this.player.sprite.y, 10);
+        this.cameras.main.shake(55, 0.005);
+        this.applyHitstop(Math.min(55, Tuning.enemy.combat.hitstopMs));
+        if (this.player.hp <= 0) {
+          this.player.hp = this.player.maxHp;
+          saveGame(this.save);
+          this.loadRoom(this.save.checkpoint.roomKey, this.save.checkpoint.spawnName, true);
+        }
+      }
+    });
+
+    // Currency drops pickup
+    this.physics.add.overlap(this.player.sprite, this.dropZones, (_p, z) => {
+      const zone = z as Phaser.GameObjects.Zone;
+      const value = Number(zone.getData('currency') ?? 1);
+
+      const vis = zone.data?.get('visual') as unknown;
+      if (vis && typeof (vis as { destroy: () => void }).destroy === 'function') (vis as { destroy: () => void }).destroy();
+      zone.destroy();
+
+      this.save.currency += value;
+      saveGame(this.save);
+      this.emitDust(this.player.sprite.x, this.player.sprite.y, 6);
+    });
 
     // Background & UI helpers
     this.createBackground();
@@ -134,8 +219,21 @@ export class GameScene extends Phaser.Scene {
   }
 
   update(_time: number, delta: number): void {
+    if (this.physics.world.isPaused) return;
+
     const input = this.inputManager.read();
     const ev = this.player.update(input, delta);
+
+    this.ensureAttackOverlap();
+
+    // Enemies / projectiles
+    for (const enemy of this.enemies) {
+      enemy.update(delta, this.player.sprite);
+    }
+    this.enemies = this.enemies.filter((e) => !e.isDead);
+    for (const proj of this.projectilePool) {
+      proj.update();
+    }
 
     // Drop-through one-way platforms (Down + Jump)
     if (input.down.isDown && input.jump.justDown) {
@@ -242,6 +340,27 @@ export class GameScene extends Phaser.Scene {
     this.currentMap?.destroy();
     this.currentMap = undefined;
 
+    // Combat entities
+    this.enemySolidCollider?.destroy();
+    this.enemySolidCollider = undefined;
+    this.projectileSolidCollider?.destroy();
+    this.projectileSolidCollider = undefined;
+
+    this.enemySprites?.clear(true, true);
+    this.enemies = [];
+
+    for (const proj of this.projectilePool) proj.despawn();
+
+    if (this.dropZones) {
+      const children = this.dropZones.getChildren();
+      for (const obj of children) {
+        const zone = obj as Phaser.GameObjects.Zone;
+        const vis = zone.data?.get('visual') as unknown;
+        if (vis && typeof (vis as { destroy: () => void }).destroy === 'function') (vis as { destroy: () => void }).destroy();
+      }
+      this.dropZones.clear(true, true);
+    }
+
     this.doorZones?.forEach((z) => {
       const vis = z.data?.get('visual');
       if (vis && typeof (vis as { destroy: () => void }).destroy === 'function') (vis as { destroy: () => void }).destroy();
@@ -323,7 +442,13 @@ export class GameScene extends Phaser.Scene {
       );
 
       // Spawn
-      const spawn = this.findObjectPoint(map, 'Spawns', spawnName) ?? { x: 64, y: 64 };
+      const spawn =
+        this.findObjectPoint(map, 'Spawns', spawnName) ??
+        (mapKey === 'hub' && spawnName === 'fromBoss'
+          ? { x: 448, y: 360 }
+          : mapKey === 'boss_ante' && spawnName === 'fromHub'
+            ? { x: 864, y: 360 }
+            : { x: 64, y: 64 });
       this.player.sprite.setPosition(spawn.x, spawn.y);
       this.player.sprite.setVelocity(0, 0);
 
@@ -332,6 +457,21 @@ export class GameScene extends Phaser.Scene {
       this.createCheckpoints(map, mapKey);
       this.createCoins(map);
       this.createAbilityPickup(map);
+      this.createEnemies(mapKey, map);
+
+      // (Re)wire collisions for room solids
+      this.enemySolidCollider?.destroy();
+      this.projectileSolidCollider?.destroy();
+      if (this.enemySprites && this.solids) {
+        this.enemySolidCollider = this.physics.add.collider(this.enemySprites, this.solids);
+      }
+      if (this.projectileGroup && this.solids) {
+        this.projectileSolidCollider = this.physics.add.collider(this.projectileGroup, this.solids, (_p) => {
+          const projSprite = _p as Phaser.Types.Physics.Arcade.ImageWithDynamicBody;
+          const proj = projSprite.getData('proj') as EnemyProjectile | undefined;
+          proj?.despawn();
+        });
+      }
 
       // Save current room as “last checkpoint room” only when in a checkpoint.
       // Here we just ensure the current room key is tracked for transitions.
@@ -372,8 +512,19 @@ export class GameScene extends Phaser.Scene {
     const layer = map.getObjectLayer('Doors');
     if (!layer) return;
 
-    this.doorZones = layer.objects.map((o) => {
-      const z = this.add.zone((o.x ?? 0) + (o.width ?? 0) / 2, (o.y ?? 0) + (o.height ?? 0) / 2, o.width ?? 16, o.height ?? 32);
+    const makeDoorZone = (o: {
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      properties?: Array<{ name: string; value: unknown }>;
+    }): Phaser.GameObjects.Zone => {
+      const x = o.x ?? 0;
+      const y = o.y ?? 0;
+      const w = o.width ?? 16;
+      const h = o.height ?? 32;
+
+      const z = this.add.zone(x + w / 2, y + h / 2, w, h);
       this.physics.add.existing(z, true);
 
       const props = (o.properties ?? []) as Array<{ name: string; value: unknown }>;
@@ -381,22 +532,72 @@ export class GameScene extends Phaser.Scene {
       const targetSpawn = String(props.find((p) => p.name === 'targetSpawn')?.value ?? 'start');
       const requires = String(props.find((p) => p.name === 'requires')?.value ?? '');
 
-  // Visual frame to make doors readable.
-  const g = this.add.graphics();
-  const locked = requires === 'threadDash' && !this.save.abilities.threadDash;
-  const color = locked ? 0xb43b45 : 0x9bd3ff;
-  g.lineStyle(2, color, locked ? 0.65 : 0.8);
-  g.strokeRoundedRect((o.x ?? 0) + 2, (o.y ?? 0) + 2, (o.width ?? 16) - 4, (o.height ?? 32) - 4, 6);
-  g.setBlendMode(Phaser.BlendModes.ADD);
-  g.setDepth(900);
-  z.data?.set('visual', g);
+      // Visual frame to make doors readable.
+      const g = this.add.graphics();
+      const locked = requires === 'threadDash' && !this.save.abilities.threadDash;
+      const color = locked ? 0xb43b45 : 0x9bd3ff;
+      g.lineStyle(2, color, locked ? 0.65 : 0.8);
+      g.strokeRoundedRect(x + 2, y + 2, w - 4, h - 4, 6);
+      g.setBlendMode(Phaser.BlendModes.ADD);
+      g.setDepth(900);
 
       z.setDataEnabled();
+      z.data?.set('visual', g);
       z.data?.set('targetRoom', targetRoom);
       z.data?.set('targetSpawn', targetSpawn);
       z.data?.set('requires', requires);
       return z;
-    });
+    };
+
+    const zones = layer.objects.map((o) => makeDoorZone(o));
+
+    const hasDoor = (targetRoom: string, targetSpawn: string): boolean => {
+      return layer.objects.some((o) => {
+        const props = (o.properties ?? []) as Array<{ name: string; value: unknown }>;
+        const tr = String(props.find((p) => p.name === 'targetRoom')?.value ?? '');
+        const ts = String(props.find((p) => p.name === 'targetSpawn')?.value ?? '');
+        return tr === targetRoom && ts === targetSpawn;
+      });
+    };
+
+    // Boss shortcut: add a direct hub ↔ boss_ante door pair even if maps haven't been regenerated yet.
+    if (this.currentRoomKey === 'hub') {
+      if (hasDoor('boss_ante', 'fromHub')) {
+        this.doorZones = zones;
+        return;
+      }
+      zones.push(
+        makeDoorZone({
+          x: 432,
+          y: 352,
+          width: 24,
+          height: 32,
+          properties: [
+            { name: 'targetRoom', value: 'boss_ante' },
+            { name: 'targetSpawn', value: 'fromHub' },
+          ],
+        }),
+      );
+    }
+
+    if (this.currentRoomKey === 'boss_ante') {
+      if (!hasDoor('hub', 'fromBoss')) {
+      zones.push(
+        makeDoorZone({
+          x: (map.widthInPixels ?? 960) - 16 - 24,
+          y: 336,
+          width: 24,
+          height: 32,
+          properties: [
+            { name: 'targetRoom', value: 'hub' },
+            { name: 'targetSpawn', value: 'fromBoss' },
+          ],
+        }),
+      );
+      }
+    }
+
+    this.doorZones = zones;
   }
 
   private createCheckpoints(map: Phaser.Tilemaps.Tilemap, roomKey: string): void {
@@ -538,6 +739,133 @@ export class GameScene extends Phaser.Scene {
       this.player.hp = this.player.maxHp;
       saveGame(this.save);
       this.loadRoom(this.save.checkpoint.roomKey, this.save.checkpoint.spawnName, true);
+    }
+  }
+
+  private ensureAttackOverlap(): void {
+    if (this.attackOverlap) return;
+    if (!this.enemySprites) return;
+    const hb = this.player.getAttackHitbox();
+    if (!hb || !hb.body) return;
+
+    this.attackOverlap = this.physics.add.overlap(hb, this.enemySprites, (_hb, e) => {
+      const enemySprite = e as Phaser.Types.Physics.Arcade.SpriteWithDynamicBody;
+      const enemy = enemySprite.getData('enemy') as EnemyBase | undefined;
+      if (!enemy) return;
+
+      enemy.takeHit(this.player.sprite.x, 1);
+
+      this.emitDust(enemySprite.x, enemySprite.y, 8);
+      this.cameras.main.shake(55, 0.006);
+      this.applyHitstop(Tuning.enemy.combat.hitstopMs);
+    });
+  }
+
+  private applyHitstop(ms: number): void {
+    const until = this.time.now + ms;
+    if (until <= this.hitstopResumeAt) return;
+    this.hitstopResumeAt = until;
+
+    if (!this.physics.world.isPaused) {
+      this.physics.world.pause();
+    }
+
+    this.hitstopEvent?.remove(false);
+    this.hitstopEvent = this.time.delayedCall(until - this.time.now, () => {
+      this.physics.world.resume();
+      this.hitstopResumeAt = 0;
+      this.hitstopEvent = undefined;
+    });
+  }
+
+  private getProjectileFromPool(): EnemyProjectile | null {
+    const max = 24;
+    for (const proj of this.projectilePool) {
+      if (!proj.sprite.active) return proj;
+    }
+    if (this.projectilePool.length >= max) return null;
+
+    const proj = new EnemyProjectile(this);
+    proj.sprite.setDataEnabled();
+    proj.sprite.setData('proj', proj);
+    this.projectileGroup?.add(proj.sprite);
+    this.projectilePool.push(proj);
+    return proj;
+  }
+
+  private spawnCurrencyDrops(x: number, y: number): void {
+    const count = Phaser.Math.Between(Tuning.enemy.loot.minCoins, Tuning.enemy.loot.maxCoins);
+    for (let i = 0; i < count; i++) {
+      const dx = Phaser.Math.Between(-10, 10);
+      const dy = Phaser.Math.Between(-10, 4);
+      const drop = new CurrencyDrop(this, x + dx, y + dy);
+      drop.zone.setData('currency', 1);
+      this.dropZones?.add(drop.zone);
+    }
+  }
+
+  private createEnemies(mapKey: string, map: Phaser.Tilemaps.Tilemap): void {
+    if (!this.enemySprites) return;
+
+    // Clear any lingering (should already be empty after clearRoom).
+    this.enemySprites.clear(true, true);
+    this.enemies = [];
+
+    const spawnMelee = (x: number, y: number) => {
+      const e = new MeleeEnemy(this, x, y, (ex, ey) => {
+        this.emitDust(ex, ey, 12);
+        this.cameras.main.shake(75, 0.006);
+        this.spawnCurrencyDrops(ex, ey);
+      });
+      this.enemies.push(e);
+      this.enemySprites?.add(e.sprite);
+    };
+
+    const spawnRanged = (x: number, y: number) => {
+      const e = new RangedEnemy(
+        this,
+        x,
+        y,
+        (ex, ey) => {
+          this.emitDust(ex, ey, 12);
+          this.cameras.main.shake(75, 0.006);
+          this.spawnCurrencyDrops(ex, ey);
+        },
+        () => this.getProjectileFromPool(),
+      );
+      this.enemies.push(e);
+      this.enemySprites?.add(e.sprite);
+    };
+
+    // Prefer an Enemies object layer if it exists.
+    const layer = map.getObjectLayer('Enemies');
+    if (layer) {
+      for (const o of layer.objects) {
+        const props = (o.properties ?? []) as Array<{ name: string; value: unknown }>;
+        const type = String(props.find((p) => p.name === 'type')?.value ?? o.name ?? 'melee');
+        const x = (o.x ?? 0) + ((o.width ?? 0) / 2);
+        const y = (o.y ?? 0) + ((o.height ?? 0) / 2);
+        if (type === 'ranged') spawnRanged(x, y);
+        else spawnMelee(x, y);
+      }
+      return;
+    }
+
+    // Fallback spawns (no map authoring yet)
+    switch (mapKey) {
+      case 'left1':
+        spawnMelee(520, 320);
+        spawnRanged(700, 200);
+        break;
+      case 'right1':
+        spawnMelee(544, 320);
+        spawnRanged(288, 240);
+        break;
+      case 'upper1':
+        spawnMelee(480, 200);
+        break;
+      default:
+        break;
     }
   }
 }

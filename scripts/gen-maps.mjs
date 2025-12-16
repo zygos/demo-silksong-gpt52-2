@@ -303,12 +303,15 @@ function makeMap({ key, solids, hazards, deco, doors = [], spawns = [], checkpoi
     pointObject({ name: 'fromLeft', x: 88, y: 360 }),
     pointObject({ name: 'fromRight', x: 864, y: 360 }),
     pointObject({ name: 'fromUp', x: 480, y: 120 }),
+    pointObject({ name: 'fromBoss', x: 448, y: 360 }),
   ];
 
   const doors = [
     doorObject({ x: 16, y: 352, targetRoom: 'left1', targetSpawn: 'fromHub' }),
     doorObject({ x: (W * 16) - 16 - 24, y: 352, targetRoom: 'right1', targetSpawn: 'fromHub' }),
     doorObject({ x: 468, y: 32, w: 24, h: 28, targetRoom: 'upper1', targetSpawn: 'fromHub' }),
+    // boss shortcut (keeps iteration/testing snappy)
+    doorObject({ x: 432, y: 352, targetRoom: 'boss_ante', targetSpawn: 'fromHub' }),
   ];
 
   const checkpoints = [checkpointObject({ spawnName: 'start', x: 480, y: 352 })];
@@ -543,11 +546,13 @@ function makeMap({ key, solids, hazards, deco, doors = [], spawns = [], checkpoi
 
   const spawns = [
     pointObject({ name: 'fromGate', x: 96, y: 360 }),
+    pointObject({ name: 'fromHub', x: 864, y: 360 }),
     pointObject({ name: 'bossCheckpoint', x: 480, y: 360 }),
   ];
 
   const doors = [
     doorObject({ x: 16, y: 336, targetRoom: 'right2_gate', targetSpawn: 'fromBoss' }),
+    doorObject({ x: (W * 16) - 16 - 24, y: 336, targetRoom: 'hub', targetSpawn: 'fromBoss' }),
   ];
 
   const checkpoints = [checkpointObject({ spawnName: 'bossCheckpoint', x: 480, y: 352 })];
